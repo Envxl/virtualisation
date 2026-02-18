@@ -1,0 +1,241 @@
+services:
+  #BD relationnelle MariaDB
+  sqldatabase:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: myrames-prod-db
+      MARIADB_USER: mariaUsr
+      MARIADB_PASSWORD_FILE: /run/secrets/db_password
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
+    volumes:
+      - db_data:/var/lib/mysql
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    secrets:
+      - db_password
+      - db_root_password
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    deploy:
+      restart_policy:
+        condition: any
+
+  #BD NoSQL MongoDB
+  nosqldatabase:
+    image: mongo:6.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: mongoUsr
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/mongo_password
+    volumes:
+      - mongo_data:/data/db
+    secrets:
+      - mongo_password
+    networks:
+      - backend-net
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    deploy:
+      restart_policy:
+        condition: any
+
+  #Message Broker RabbitMQ
+  broker:
+    image: rabbitmq:3.12-management
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        export RABBITMQ_DEFAULT_PASS=$$(cat /run/secrets/broker_password)
+        rabbitmq-plugins enable --offline rabbitmq_stomp
+        rabbitmq-server
+    environment:
+      RABBITMQ_DEFAULT_USER: brokerusr
+    ports:
+      - "15672:15672"
+      - "61613:61613"
+    secrets:
+      - broker_password
+    networks:
+      - backend-net
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    deploy:
+      restart_policy:
+        condition: any
+
+  #API REST
+  restapi:
+    build:
+      context: .
+      dockerfile: Dockerfile.rest
+    environment:
+      MARIADB_USER: mariaUsr
+      MONGO_USER: mongoUsr
+    secrets:
+      - db_password
+      - mongo_password
+    networks:
+      - backend-net
+      - frontend-net
+    depends_on:
+      sqldatabase:
+        condition: service_healthy
+      nosqldatabase:
+        condition: service_healthy
+    healthcheck:
+      test: curl --fail http://localhost:5001/api/health || exit 1
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    deploy:
+      restart_policy:
+        condition: any
+
+  #API Temps Réel
+  wsapi:
+    image: maven:3-eclipse-temurin-21
+    working_dir: /app
+    volumes:
+      - ./RealtimeAPI:/app
+      - maven_repo:/root/.m2
+      - java_target:/app/target
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        echo "Chargement des secrets..."
+        export SPRING_DATASOURCE_PASSWORD=$(cat /run/secrets/db_password)
+        export SPRING_DATA_MONGODB_PASSWORD=$(cat /run/secrets/mongo_password)
+        export APP_BROKER_PASSWORD=$(cat /run/secrets/broker_password)
+        echo "Lancement de l'application..."
+        mvn spring-boot:run
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mariadb://sqldatabase:3306/myrames-prod-db
+      SPRING_DATASOURCE_USERNAME: mariaUsr
+      SPRING_DATA_MONGODB_HOST: nosqldatabase
+      SPRING_DATA_MONGODB_USERNAME: mongoUsr
+      APP_BROKER_HOST: broker
+      APP_BROKER_LOGIN: brokerusr
+    secrets:
+      - db_password
+      - mongo_password
+      - broker_password
+    networks:
+      - backend-net
+      - frontend-net
+    depends_on:
+      sqldatabase:
+        condition: service_healthy
+      nosqldatabase:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    healthcheck:
+      test: curl --fail http://localhost:8080/actuator/health || exit 1
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    deploy:
+      restart_policy:
+        condition: any
+
+  #Builder Webapp NodeJS
+  webapp:
+    image: node:22
+    working_dir: /app
+    volumes:
+      - ./app:/app
+      - app_build:/app/build
+    #Commande pour installe et builde
+    command: /bin/sh -c "npm install && npm run build"
+    profiles:
+      - build-only
+
+  #Serveur Front Nginx
+  front:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - app_build:/var/www/app:ro
+    networks:
+      - frontend-net
+    depends_on:
+      restapi:
+        condition: service_started
+      wsapi:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    deploy:
+      restart_policy:
+        condition: any
+
+  #Services d'Administration
+  phpmyadmin:
+    image: phpmyadmin
+    profiles: ["dev-tool"]
+    environment:
+      PMA_HOST: sqldatabase
+      PMA_USER: mariaUsr
+      PMA_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    ports:
+      - "8081:80"
+    networks:
+      - backend-net
+
+  mongo-express:
+    image: mongo-express
+    profiles: ["dev-tool"]
+    environment:
+      ME_CONFIG_MONGODB_SERVER: nosqldatabase
+      ME_CONFIG_MONGODB_ADMINUSERNAME: mongoUsr
+      ME_CONFIG_MONGODB_ADMINPASSWORD_FILE: /run/secrets/mongo_password
+    secrets:
+      - mongo_password
+    ports:
+      - "8082:8081"
+    networks:
+      - backend-net
+
+#Réseaux
+networks:
+  backend-net:
+    internal: true
+  frontend-net:
+
+#Volumes
+volumes:
+  db_data:
+  mongo_data:
+  maven_repo:
+  java_target:
+  app_build:
+
+#Secrets
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+  db_root_password:
+    file: ./secrets/db_root_password.txt
+  mongo_password:
+    file: ./secrets/mongo_password.txt
+  broker_password:
+    file: ./secrets/broker_password.txt
